@@ -1,7 +1,7 @@
 import { EvidenceArchive } from '../evidence/archive.js';
 import { exportTransfer, importTransfer, readTransfer, verifyTransfer } from '../evidence/transfer.js';
 import { analyze } from '../inference/solve.js';
-import { compareCards, translate, translateFrame } from '../lab/cards.js';
+import { compareCards, translate, translateFrame, translateParts } from '../lab/cards.js';
 import { recommend } from '../lab/suggest.js';
 import { explainCandidate, coverageReport } from '../lab/explain.js';
 import { compareWitness } from '../lab/witness.js';
@@ -24,6 +24,7 @@ node cli/main.js --archive DIRECTORY witness FIELD LEFT RIGHT CAPTURE_DIGEST...
 node cli/main.js --archive DIRECTORY issue CAPTURE_DIGEST...
 node cli/main.js --archive DIRECTORY read CARD_DIGEST PAYLOAD_HEX
 node cli/main.js --archive DIRECTORY read-frame CARD_DIGEST BUILD_DIGEST FRAME_HEX
+node cli/main.js --archive DIRECTORY read-parts CARD_DIGEST BUILD_DIGEST PART_HEX...
 node cli/main.js --archive DIRECTORY compare OLD_CARD_DIGEST NEW_CARD_DIGEST
 node cli/main.js --archive DIRECTORY export CARD_DIGEST
 node cli/main.js --archive DIRECTORY verify PACKAGE
@@ -102,6 +103,11 @@ async function framedReading(vault, [id, build, bytes]) {
   return translateFrame(plan, card, bytes, build);
 }
 
+async function segmentedReading(vault, [id, build, ...parts]) {
+  const { plan, card } = await vault.useCard(id);
+  return translateParts(plan, card, parts, build);
+}
+
 async function comparison(vault, [first, second]) {
   const [before, after] = await Promise.all([vault.useCard(first), vault.useCard(second)]);
   return compareCards(before.card, after.card);
@@ -120,6 +126,7 @@ const table = new Map([
   ['issue', { min: 1, max: 32, execute: (vault, args) => vault.issue(args) }],
   ['read', { min: 2, max: 2, execute: reading }],
   ['read-frame', { min: 3, max: 3, execute: framedReading }],
+  ['read-parts', { min: 3, max: 4, execute: segmentedReading }],
   ['compare', { min: 2, max: 2, execute: comparison }],
   ['export', { min: 1, max: 1, execute: (vault, [id]) => exportTransfer(vault, id) }],
   ['verify', { min: 1, max: 1, execute: verifyPackage }],

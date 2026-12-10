@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #ifndef PROFILE
 #define PROFILE 1
@@ -51,12 +52,36 @@ static void encode(unsigned char *out, int32_t level, int32_t temp, int32_t cond
         le16(out, (uint16_t)level);
         be16(out + 2, (uint16_t)(temp * 10));
         le16(out + 6, (uint16_t)(cond + 100));
-    } else {
+    } else if (PROFILE == 2) {
         le16(out, (uint16_t)temp);
         be16(out + 4, (uint16_t)level);
         be16(out + 8, (uint16_t)(cond * 2));
+    } else {
+        le16(out, (uint16_t)level);
+        be16(out + 2, (uint16_t)(temp * 10));
+        le32(out + 4, (uint32_t)(cond * 256 + level + 1000));
+        be16(out + 8, (uint16_t)(cond + 100));
     }
 }
+
+#if PROFILE >= 3
+static int send_segment(uint16_t seq, uint8_t part, uint16_t tag, const unsigned char *bytes) {
+    unsigned char frame[12 + 6 + 4];
+    frame[0] = 'F';
+    frame[1] = 'S';
+    frame[2] = 1;
+    frame[3] = 0;
+    le16(frame + 4, seq);
+    frame[6] = part;
+    frame[7] = 2;
+    le16(frame + 8, tag);
+    le16(frame + 10, 6);
+    memcpy(frame + 12, bytes, 6);
+    le32(frame + 18, fnv(frame, 18));
+    if (fwrite(frame, 1, sizeof(frame), stdout) != sizeof(frame) || fflush(stdout) != 0) return 4;
+    return 0;
+}
+#endif
 
 int main(void) {
     unsigned char req[22];
@@ -76,9 +101,19 @@ int main(void) {
             fprintf(stderr, "request exceeds synthetic bench range\n");
             return 3;
         }
+#if PROFILE >= 3
+        /* 旧采集程序：量程切换附近先送低字段，再送高字段。
+           PROFILE 3 两段同属一次测量；PROFILE 4 高字段跨过一次实际更新。 */
+        unsigned char payload[12];
+        uint16_t seq = u16le(req + 4);
+        encode(payload, level, temp, cond);
+        if (send_segment(seq, 0, seq, payload) != 0) return 4;
+        if (send_segment(seq, 1, (uint16_t)(seq + (PROFILE == 4 ? 1 : 0)), payload + 6) != 0) return 4;
+#else
         unsigned char answer[24] = {'F', 'R', 1, 0, req[4], req[5], 12, 0};
         encode(answer + 8, level, temp, cond);
         le32(answer + 20, fnv(answer, 20));
         if (fwrite(answer, 1, sizeof(answer), stdout) != sizeof(answer) || fflush(stdout) != 0) return 4;
+#endif
     }
 }

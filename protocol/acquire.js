@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { CalibrationError, check, fingerprint, label, readBounded, sha } from './rules.js';
 import { planIdentity, PROBE_LIMIT } from './plan.js';
 import { validateRecord } from './trials.js';
-import { FRAME_MAX, request, ResponseStream } from './wire.js';
+import { request, ResponseStream, SEGMENT_FRAME_MAX, segmentSpan } from './wire.js';
 
 const TIMEOUT = 5000;
 const STDERR_LIMIT = 4096;
@@ -29,6 +29,7 @@ function exchange(executable, probes, size) {
     const child = spawn(executable, [], { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = new ResponseStream();
     const trials = [];
+    let pending = [];
     let error = null;
     let stderr = '';
     let outputBytes = 0;
@@ -50,14 +51,26 @@ function exchange(executable, probes, size) {
       if (error) return;
       outputBytes += chunk.length;
       try {
-        check(outputBytes <= probes.length * FRAME_MAX, 'ACQUISITION_LIMIT', 'instrument sent excessive output');
+        check(outputBytes <= probes.length * SEGMENT_FRAME_MAX, 'ACQUISITION_LIMIT', 'instrument sent excessive output');
         for (const frame of stream.push(chunk)) {
-          const position = trials.length;
-          check(position < probes.length && frame.seq === position + 1, 'WIRE_SEQUENCE',
-            `unexpected instrument response ${frame.seq} at position ${position + 1}`);
-          check(frame.payload.length === size, 'INVALID_TRIAL', 'instrument response has an unexpected payload size');
-          const probe = probes[position];
-          trials.push({ id: probe.id, frame: frame.bytes.toString('hex') });
+          check(frame.seq === trials.length + 1, 'WIRE_SEQUENCE',
+            `unexpected instrument response ${frame.seq} at position ${trials.length + 1}`);
+          check(trials.length < probes.length, 'WIRE_SEQUENCE', 'instrument sent too many responses');
+          if (frame.kind === 'segment') {
+            const [start, end] = segmentSpan(size, frame.part, frame.parts);
+            check(frame.payload.length === end - start, 'INVALID_TRIAL',
+              'instrument segment has an unexpected payload size');
+            pending.push(frame);
+            if (pending.length === frame.parts) {
+              trials.push({ id: probes[trials.length].id, parts: pending.map(part => part.bytes.toString('hex')) });
+              pending = [];
+            }
+          } else {
+            check(pending.length === 0, 'WIRE_SEQUENCE',
+              'complete response arrived before its segments finished');
+            check(frame.payload.length === size, 'INVALID_TRIAL', 'instrument response has an unexpected payload size');
+            trials.push({ id: probes[trials.length].id, frame: frame.bytes.toString('hex') });
+          }
         }
       } catch (cause) {
         stop(cause);
@@ -69,7 +82,7 @@ function exchange(executable, probes, size) {
         if (error) throw error;
         check(code === 0, 'ACQUISITION_EXIT', `instrument stopped with ${signal ?? code}: ${stderr.trim()}`);
         stream.finish();
-        check(trials.length === probes.length, 'WIRE_TRUNCATED',
+        check(pending.length === 0 && trials.length === probes.length, 'WIRE_TRUNCATED',
           `instrument returned ${trials.length} of ${probes.length} responses`);
         resolve(trials);
       } catch (cause) {

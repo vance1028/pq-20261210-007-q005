@@ -1,5 +1,7 @@
-import { agrees, findDisagreement, geometry, interpreted, rawValue } from './encoding.js';
-import { knownObservations, referencesSeen } from '../protocol/coverage.js';
+import {
+  agrees, candidateEvidence, disagreementEvidence, geometry, interpretedEvidence, rawEvidence,
+} from './encoding.js';
+import { knownObservations } from '../protocol/coverage.js';
 
 const SEARCH_NODE_LIMIT = 250000;
 const LAYOUT_LIMIT = 512;
@@ -13,20 +15,34 @@ function calibrate(field, trials) {
   for (const candidate of field.candidates) {
     const misses = [];
     let mismatches = 0;
+    let observed = 0;
     for (const trial of fit) {
       const reference = trial.definition.reference[field.id];
-      const observed = rawValue(trial.payload, candidate);
-      if (!agrees(observed, candidate, reference)) {
+      const evidence = candidateEvidence(trial, candidate);
+      if (!evidence) continue;
+      observed += 1;
+      if (!agrees(rawEvidence(evidence, candidate), candidate, reference)) {
         mismatches += 1;
         if (misses.length < REJECTION_EXAMPLES) {
-          misses.push({ trial: trial.id, expected: reference, observed: interpreted(trial.payload, candidate) });
+          misses.push({ trial: trial.id, expected: reference, observed: interpretedEvidence(evidence, candidate) });
         }
       }
     }
     if (mismatches) rejected.push({ candidate: candidate.id, mismatches, examples: misses });
-    else viable.push({ candidate, mask: geometry(candidate).mask });
+    else viable.push({ candidate, mask: geometry(candidate).mask, observed });
   }
-  return { id: field.id, fit: knownObservations(trials, field.id, 'fit').size, viable, rejected };
+  return { id: field.id, viable, rejected };
+}
+
+function observingGroups(trials, fieldId, role, viable) {
+  const groups = knownObservations(trials, fieldId, role);
+  const kept = new Map();
+  for (const [settings, group] of groups) {
+    const covered = viable.every(({ candidate }) =>
+      group.some(trial => candidateEvidence(trial, candidate)));
+    if (covered) kept.set(settings, group);
+  }
+  return kept;
 }
 
 function pattern(layout) {
@@ -81,8 +97,10 @@ function verify(layout, trials) {
     for (const { field, candidate } of layout) {
       const value = trial.definition.reference[field];
       if (value === null) continue;
+      const evidence = candidateEvidence(trial, candidate);
+      if (!evidence) continue;
       coverage.set(field, coverage.get(field) + 1);
-      const issue = findDisagreement(trial.payload, field, candidate, value);
+      const issue = disagreementEvidence(evidence, field, candidate, value);
       if (issue) mismatches.push({ trial: trial.id, ...issue });
     }
   }
@@ -94,14 +112,19 @@ export function analyze(plan, record) {
   const { layouts, complete, visits, overlaps, peakDepth } = enumerate(domains);
   const validation = layouts.length === 1 && complete ? verify(layouts[0], record.trials) : null;
   const includedProbes = record.trials.map(trial => ({ id: trial.id, role: trial.definition.role }));
-  const shortages = domains.flatMap(item => {
+  const groups = new Map(domains.map(domain => [domain.id, {
+    fit: observingGroups(record.trials, domain.id, 'fit', domain.viable),
+    verify: observingGroups(record.trials, domain.id, 'verify', domain.viable),
+  }]));
+  const shortages = domains.flatMap(domain => {
     const needs = [];
-    if (item.fit < plan.minimum.fit) {
-      needs.push({ field: item.id, role: 'fit', observed: item.fit, need: plan.minimum.fit });
+    const fit = groups.get(domain.id).fit.size;
+    if (fit < plan.minimum.fit) {
+      needs.push({ field: domain.id, role: 'fit', observed: fit, need: plan.minimum.fit });
     }
-    const held = knownObservations(record.trials, item.id, 'verify').size;
+    const held = groups.get(domain.id).verify.size;
     if (held < plan.minimum.verify) {
-      needs.push({ field: item.id, role: 'verify', observed: held, need: plan.minimum.verify });
+      needs.push({ field: domain.id, role: 'verify', observed: held, need: plan.minimum.verify });
     }
     return needs;
   });
@@ -117,12 +140,28 @@ export function analyze(plan, record) {
     identity: record.identity,
     probeCost: record.cost,
     includedProbes,
-    referenceGroups: Object.fromEntries(domains.map(({ id }) => [id, referencesSeen(record.trials, id, 'fit')])),
-    fields: domains.map(({ id, fit, viable, rejected }) => ({
-      id,
-      fit,
-      surviving: viable.map(({ candidate }) => candidate.id),
-      rejected,
+    referenceGroups: Object.fromEntries(domains.map(domain => [domain.id,
+      [...groups.get(domain.id).fit].map(([settings, group]) => ({
+        settings,
+        probes: group.map(trial => trial.id),
+        reference: group[0].definition.reference[domain.id],
+      }))])),
+    fields: domains.map(domain => ({
+      id: domain.id,
+      fit: groups.get(domain.id).fit.size,
+      verify: groups.get(domain.id).verify.size,
+      surviving: domain.viable.map(({ candidate }) => candidate.id),
+      unobserved: domain.viable.filter(({ observed }) => observed === 0).map(({ candidate }) => candidate.id),
+      rejected: domain.rejected,
+    })),
+    incoming: record.trials.map(trial => ({
+      id: trial.id,
+      role: trial.definition.role,
+      kind: trial.kind,
+      parts: trial.segments ? trial.segments.map(({ part, tags }) => ({ part, tags })) : null,
+      supported: Object.fromEntries(domains.map(domain => [domain.id,
+        domain.viable.filter(({ candidate }) => candidateEvidence(trial, candidate))
+          .map(({ candidate }) => candidate.id)])),
     })),
     layouts,
     search: { complete, visits, overlaps, peakDepth, layoutCount: layouts.length },

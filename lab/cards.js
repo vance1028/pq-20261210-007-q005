@@ -1,8 +1,11 @@
 import { analyze } from '../inference/solve.js';
-import { interpreted } from '../inference/encoding.js';
-import { check, digest, fingerprint, label, shape } from '../protocol/rules.js';
+import { candidateEvidence, interpreted, interpretedEvidence } from '../inference/encoding.js';
+import { check, digest, fingerprint, label, list, shape, unique } from '../protocol/rules.js';
 import { payloadHex } from '../protocol/plan.js';
-import { FRAME_MAX, HEADER_SIZE, readFrame } from '../protocol/wire.js';
+import { compose } from '../protocol/trials.js';
+import {
+  FRAME_MAX, HEADER_SIZE, PARTS, readFrame, readSegment, SEGMENT_FRAME_MAX, SEGMENT_HEADER_SIZE, segmentSpan,
+} from '../protocol/wire.js';
 import { bytesFromHex } from '../protocol/rules.js';
 
 export const CARD_LIMIT = 24 * 1024;
@@ -16,6 +19,7 @@ function material(plan, record, materials, layout) {
     trials: record.trials.map(trial => ({
       id: trial.id,
       role: trial.definition.role,
+      kind: trial.kind,
       witness: fingerprint(trial.frames),
     })),
     fields: layout.map(({ field, candidate }) => ({
@@ -77,6 +81,48 @@ export function translateFrame(plan, card, input, expectedBuild) {
   return {
     sequence: frame.seq,
     ...translate(plan, card, frame.payload.toString('hex')),
+  };
+}
+
+export function translateParts(plan, card, input, expectedBuild) {
+  digest(expectedBuild, 'observed build identity');
+  check(expectedBuild === card.build, 'CARD_MISMATCH',
+    'observed segments belong to a different instrument build');
+  const decoded = list(input, 1, PARTS, 'response parts').map(hex =>
+    readSegment(bytesFromHex(hex, SEGMENT_HEADER_SIZE + 5, SEGMENT_FRAME_MAX, 'response part')));
+  unique(decoded, frame => frame.part, 'response part');
+  check(decoded.every(frame => frame.seq === decoded[0].seq), 'WIRE_SEQUENCE',
+    'response parts carry different sequences');
+  const segments = decoded.sort((a, b) => a.part - b.part).map(frame => {
+    const [start, end] = segmentSpan(card.payloadBytes, frame.part, frame.parts);
+    check(frame.payload.length === end - start, 'WIRE_PART',
+      `segment ${frame.part} disagrees with the card payload length`);
+    return { part: frame.part, start, end, payload: frame.payload, tags: [frame.tag], frames: [] };
+  });
+  const composed = compose(segments);
+  const trial = { kind: composed.kind, payload: composed.payload, tag: composed.tag, segments };
+  const values = card.fields.map(({ field, unit, candidate }) => {
+    const evidence = candidateEvidence(trial, candidate);
+    if (evidence) {
+      return { field, unit, status: 'ok', ...interpretedEvidence(evidence, candidate), basis: evidence.basis };
+    }
+    if (segments.length === PARTS) {
+      return { field, unit, status: 'attribution-conflict', tags: segments.map(segment => segment.tags[0]) };
+    }
+    return { field, unit, status: 'missing-part', received: segments.map(segment => segment.part) };
+  });
+  return {
+    card: card.id,
+    device: card.device,
+    build: card.build,
+    sequence: decoded[0].seq,
+    sameMeasurement: composed.sameMeasurement,
+    parts: segments.map(segment => ({
+      part: segment.part,
+      tag: segment.tags[0],
+      bytes: segment.payload.toString('hex'),
+    })),
+    values,
   };
 }
 

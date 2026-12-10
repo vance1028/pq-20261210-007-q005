@@ -1,6 +1,6 @@
 import { CARD_LIMIT, cardMaterials, certify, verifyCard } from '../lab/cards.js';
 import { PLAN_BYTES, validatePlan } from '../protocol/plan.js';
-import { combineRecords, RECORD_BYTES, validateRecord } from '../protocol/trials.js';
+import { combineRecords, normalizedRecord, RECORD_BYTES, validateRecord } from '../protocol/trials.js';
 import { check, digest, fingerprint, json, parse, readBounded, shape } from '../protocol/rules.js';
 
 export const MAX_MATERIALS = 32;
@@ -26,10 +26,8 @@ function openMaterial(item) {
   check(item.bundle.schema === 1, 'TRANSFER_INTEGRITY', 'unsupported portable capture schema');
   const plan = validatePlan(item.bundle.plan);
   const record = validateRecord(item.bundle.record, plan);
-  check(fingerprint({ schema: 1, plan, record: {
-    ...record.identity,
-    trials: record.trials.map(({ id, frame }) => ({ id, frame })),
-  } }) === item.id, 'TRANSFER_INTEGRITY', 'portable capture is not normalized');
+  check(fingerprint({ schema: 1, plan, record: normalizedRecord(record) }) === item.id,
+    'TRANSFER_INTEGRITY', 'portable capture is not normalized');
   return { id: item.id, plan, record };
 }
 

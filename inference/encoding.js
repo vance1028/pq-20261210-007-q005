@@ -14,11 +14,35 @@ export function geometry(candidate) {
   };
 }
 
-export function rawValue(payload, candidate) {
+export function candidateEvidence(trial, candidate) {
+  const { start, end } = geometry(candidate);
+  if (trial.payload) {
+    const basis = trial.kind === 'composed'
+      ? { kind: 'composed', tag: trial.tag }
+      : { kind: 'complete' };
+    return { source: trial.payload, base: 0, basis };
+  }
+  for (const segment of trial.segments ?? []) {
+    if (start >= segment.start && end <= segment.end) {
+      return {
+        source: segment.payload,
+        base: segment.start,
+        basis: { kind: 'segment', part: segment.part, tags: [...segment.tags] },
+      };
+    }
+  }
+  return null;
+}
+
+export function rawEvidence(evidence, candidate) {
   const { signed, endian, width } = ENCODINGS[candidate.encoding];
-  const { offset } = candidate;
-  return signed ? payload['readInt' + endian](offset, width) :
-    payload['readUInt' + endian](offset, width);
+  const at = candidate.offset - evidence.base;
+  return signed ? evidence.source['readInt' + endian](at, width) :
+    evidence.source['readUInt' + endian](at, width);
+}
+
+export function rawValue(payload, candidate) {
+  return rawEvidence({ source: payload, base: 0 }, candidate);
 }
 
 export function numerator(raw, candidate) {
@@ -34,12 +58,16 @@ function gcd(a, b) {
   return a < 0n ? -a : a;
 }
 
-export function interpreted(payload, candidate) {
-  const raw = rawValue(payload, candidate);
+export function interpretedEvidence(evidence, candidate) {
+  const raw = rawEvidence(evidence, candidate);
   const value = numerator(raw, candidate);
   const denominator = BigInt(candidate.scaleDen);
   const divisor = gcd(value, denominator);
   return { raw, numerator: (value / divisor).toString(), denominator: (denominator / divisor).toString() };
+}
+
+export function interpreted(payload, candidate) {
+  return interpretedEvidence({ source: payload, base: 0 }, candidate);
 }
 
 export function predict(reference, candidate) {
@@ -56,9 +84,13 @@ export function predict(reference, candidate) {
   return encoded;
 }
 
-export function findDisagreement(payload, field, candidate, reference) {
+export function disagreementEvidence(evidence, field, candidate, reference) {
   if (reference === null) return null;
-  const raw = rawValue(payload, candidate);
+  const raw = rawEvidence(evidence, candidate);
   if (agrees(raw, candidate, reference)) return null;
-  return { field, candidate: candidate.id, expected: reference, actual: interpreted(payload, candidate) };
+  return { field, candidate: candidate.id, expected: reference, actual: interpretedEvidence(evidence, candidate) };
+}
+
+export function findDisagreement(payload, field, candidate, reference) {
+  return disagreementEvidence({ source: payload, base: 0 }, field, candidate, reference);
 }

@@ -1,5 +1,5 @@
 import { analyze } from '../inference/solve.js';
-import { agrees, geometry, interpreted } from '../inference/encoding.js';
+import { agrees, candidateEvidence, geometry, interpretedEvidence } from '../inference/encoding.js';
 import { check, label } from '../protocol/rules.js';
 import { usableReferenceGroups } from '../protocol/coverage.js';
 
@@ -7,7 +7,19 @@ const MAX_SAMPLES_IN_REPORT = 32;
 
 function trialEvidence(trial, field, candidate) {
   const reference = trial.definition.reference[field];
-  const measurement = interpreted(trial.payload, candidate);
+  const evidence = candidateEvidence(trial, candidate);
+  if (!evidence) {
+    return {
+      probe: trial.id,
+      role: trial.definition.role,
+      reference,
+      verdict: reference === null ? 'no-reference' : 'no-evidence',
+      bytes: null,
+      basis: null,
+    };
+  }
+  const measurement = interpretedEvidence(evidence, candidate);
+  const { start, end } = geometry(candidate);
   return {
     probe: trial.id,
     role: trial.definition.role,
@@ -15,7 +27,8 @@ function trialEvidence(trial, field, candidate) {
     measurement,
     verdict: reference === null ? 'no-reference' :
       agrees(measurement.raw, candidate, reference) ? 'agrees' : 'disagrees',
-    bytes: trial.payload.subarray(geometry(candidate).start, geometry(candidate).end).toString('hex'),
+    bytes: evidence.source.subarray(start - evidence.base, end - evidence.base).toString('hex'),
+    basis: evidence.basis,
   };
 }
 
@@ -58,10 +71,16 @@ export function explainCandidate(plan, record, field, candidateId) {
     range: { start, end },
     status,
     captures: record.identity,
-    local: { observed: fitting.length, referenced: domain.fit, disagreements: fittingDisagreements.length },
+    local: {
+      observed: fitting.length,
+      referenced: domain.fit,
+      covered: fitting.filter(evidence => evidence.basis).length,
+      disagreements: fittingDisagreements.length,
+    },
     independent: {
       observed: checks.length,
       referenced: checks.filter(item => item.reference !== null).length,
+      covered: checks.filter(evidence => evidence.basis).length,
       disagreements: verificationDisagreements.length,
     },
     global: { complete: result.search.complete, matchingLayouts: matchingLayouts.length, geometryConflicts,
@@ -96,10 +115,13 @@ export function coverageReport(plan, record) {
     const verify = span(definition, record.trials, 'verify');
     const a = new Set(fit.uniqueReferences);
     const b = new Set(verify.uniqueReferences);
+    const domain = result.fields.find(item => item.id === definition.id);
     return {
       field: definition.id,
       fit,
       verify,
+      evidence: { fit: domain.fit, verify: domain.verify },
+      unobserved: domain.unobserved,
       referenceGroups: usableReferenceGroups(record.trials, definition.id),
       independentValues: verify.uniqueReferences.filter(value => !a.has(value)),
       coveredOnlyInFit: fit.uniqueReferences.filter(value => !b.has(value)),

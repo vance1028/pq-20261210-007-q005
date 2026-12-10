@@ -4,11 +4,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileBench, fit, held, makePlan } from './bench.js';
+import { compileBench, fit, held, makePlan, makeSegmentedPlan } from './bench.js';
 
 const directory = await mkdtemp(join(tmpdir(), 'flowglass-demo-'));
 try {
-  const [first, second] = compileBench(directory);
+  const [first, second, splitSame, splitUpdate] = compileBench(directory);
   const cli = fileURLToPath(new URL('../cli/main.js', import.meta.url));
   const plan = makePlan();
   const planFile = join(directory, 'plan.json');
@@ -20,11 +20,11 @@ try {
       { timeout: 8500, encoding: 'utf8' }));
   }
   const call = (...args) => cliAt(local, ...args);
-  async function gather(binary, probeIds) {
-    const acquired = call('acquire-trusted', binary, 'intake-02', planFile, ...probeIds);
+  async function gather(binary, probeIds, planPath = planFile) {
+    const acquired = call('acquire-trusted', binary, 'intake-02', planPath, ...probeIds);
     const file = join(directory, acquired.identity + '.json');
     await writeFile(file, JSON.stringify(acquired.document));
-    return call('submit', planFile, file);
+    return call('submit', planPath, file);
   }
   const narrow = await gather(first, ['zero']);
   const ambiguous = call('analyze', narrow.id);
@@ -61,6 +61,47 @@ try {
   const imported = cliAt(remote, 'import', packageFile);
   assert.equal(imported.card, approved.saved);
   assert.deepEqual(cliAt(remote, 'read', imported.card, baseTrial.payload), reading);
+
+  // 二段响应：旧采集程序先送低字段、再送高字段
+  const segPlan = makeSegmentedPlan();
+  const segPlanFile = join(directory, 'segmented-plan.json');
+  await writeFile(segPlanFile, JSON.stringify(segPlan));
+  const segFit = await gather(splitSame, ['zero', 'rise', 'negative'], segPlanFile);
+  const segHeld = await gather(splitSame, held, segPlanFile);
+  const segAnalysis = call('analyze', segFit.id, segHeld.id);
+  assert.equal(segAnalysis.outcome, 'qualified');
+  assert.equal(segAnalysis.incoming.find(trial => trial.id === 'rise').kind, 'composed');
+  const segApproved = call('issue', segFit.id, segHeld.id);
+  assert.equal(segApproved.issued, true);
+  const segTrial = call('trial', segHeld.id, 'check-low');
+  assert.equal(segTrial.kind, 'composed');
+  const segParts = segTrial.parts.map(part => part.frames[0]);
+  const segReading = call('read-parts', segApproved.saved, segTrial.build, ...segParts);
+  assert.equal(segReading.sameMeasurement, true);
+  assert.deepEqual(segReading.values.map(item => [item.field, item.status, item.numerator]), [
+    ['conductance', 'ok', '312'], ['flow', 'ok', '80817'], ['level', 'ok', '-55'], ['temperature', 'ok', '-18'],
+  ]);
+  assert.equal(segReading.values.find(item => item.field === 'flow').basis.kind, 'composed');
+  const lowOnly = call('read-parts', segApproved.saved, segTrial.build, segParts[0]);
+  assert.deepEqual(lowOnly.values.map(item => [item.field, item.status]), [
+    ['conductance', 'missing-part'], ['flow', 'missing-part'], ['level', 'ok'], ['temperature', 'ok'],
+  ]);
+  const crossed = await gather(splitUpdate, ['zero', 'rise', 'negative', ...held], segPlanFile);
+  const crossedAnalysis = call('analyze', crossed.id);
+  assert.equal(crossedAnalysis.outcome, 'ambiguous');
+  assert.equal(crossedAnalysis.incoming[0].kind, 'conflicted');
+  assert.equal(crossedAnalysis.fields.find(field => field.id === 'flow').fit, 0);
+  assert.equal(crossedAnalysis.fields.find(field => field.id === 'level').fit, 3);
+  assert.equal(call('issue', crossed.id).issued, false);
+  const segTransfer = call('export', segApproved.saved);
+  const segPackageFile = join(directory, 'segmented-portable.json');
+  await writeFile(segPackageFile, JSON.stringify(segTransfer));
+  const segRemote = join(directory, 'segmented-remote');
+  const segImported = cliAt(segRemote, 'import', segPackageFile);
+  assert.equal(segImported.card, segApproved.saved);
+  assert.deepEqual(cliAt(segRemote, 'read-parts', segImported.card, segTrial.build, ...segParts).values,
+    segReading.values);
+
   console.log(JSON.stringify({
     outcomes: [ambiguous.outcome, afterFit.outcome, approved.issued && 'qualified'],
     originalLayouts: ambiguous.search.layoutCount,
@@ -70,6 +111,18 @@ try {
     differentPayloads: [baseTrial.payload, secondTrial.payload],
     readerCompatible: diff.readerCompatible,
     portableCardVerified: imported.card === approved.saved,
+    segmented: {
+      outcome: segAnalysis.outcome,
+      longField: segReading.values.find(item => item.field === 'flow').numerator,
+      longFieldBasis: segReading.values.find(item => item.field === 'flow').basis,
+      lowPartOnly: lowOnly.values.map(item => [item.field, item.status]),
+      crossedUpdate: {
+        outcome: crossedAnalysis.outcome,
+        flowFitGroups: crossedAnalysis.fields.find(field => field.id === 'flow').fit,
+        levelFitGroups: crossedAnalysis.fields.find(field => field.id === 'level').fit,
+      },
+      remotePartsVerified: segImported.card === segApproved.saved,
+    },
   }, null, 2));
 } finally {
   await rm(directory, { recursive: true, force: true });

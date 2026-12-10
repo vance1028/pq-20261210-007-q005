@@ -3,17 +3,13 @@ import { link, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { CARD_LIMIT, certify, cardMaterials, verifyCard } from '../lab/cards.js';
 import { validatePlan, planIdentity, PLAN_BYTES } from '../protocol/plan.js';
-import { combineRecords, validateRecord, RECORD_BYTES } from '../protocol/trials.js';
+import { combineRecords, normalizedRecord, validateRecord, RECORD_BYTES } from '../protocol/trials.js';
 import {
   check, digest, fingerprint, json, parse, readBounded, sha, shape,
 } from '../protocol/rules.js';
 
 const BUNDLE_LIMIT = RECORD_BYTES + PLAN_BYTES + 32 * 1024;
 const DIR_LIMIT = 20000;
-
-function normalizedRecord(record) {
-  return { ...record.identity, trials: record.trials.map(({ id, frame }) => ({ id, frame })) };
-}
 
 async function syncParent(path) {
   if (process.platform === 'win32') return;
@@ -195,7 +191,7 @@ export class EvidenceArchive {
     const { record } = await this.load(id);
     const trial = record.trials.find(item => item.id === trialName);
     check(trial, 'TRIAL_NOT_FOUND', `capture ${id} has no trial ${trialName}`);
-    return {
+    const base = {
       capture: id,
       ...record.identity,
       trial: trial.id,
@@ -203,7 +199,24 @@ export class EvidenceArchive {
       role: trial.definition.role,
       settings: trial.definition.settings,
       trustedReference: trial.definition.reference,
-      payload: trial.payload.toString('hex'),
+      kind: trial.kind,
+      payload: trial.payload ? trial.payload.toString('hex') : null,
+    };
+    if (trial.segments) {
+      return {
+        ...base,
+        parts: trial.segments.map(segment => ({
+          part: segment.part,
+          tags: segment.tags,
+          bytes: segment.payload.toString('hex'),
+          frames: segment.frames,
+        })),
+        sameMeasurement: trial.sameMeasurement,
+        witness: fingerprint({ id: trial.id, frames: trial.parts }),
+      };
+    }
+    return {
+      ...base,
       frame: trial.frame,
       witness: fingerprint({ id: trial.id, frame: trial.frame }),
     };

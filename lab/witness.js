@@ -1,5 +1,5 @@
 import { analyze } from '../inference/solve.js';
-import { geometry, interpreted, rawValue, agrees } from '../inference/encoding.js';
+import { agrees, candidateEvidence, geometry, interpretedEvidence } from '../inference/encoding.js';
 import { check, label } from '../protocol/rules.js';
 
 function candidatePair(plan, field, left, right) {
@@ -9,25 +9,28 @@ function candidatePair(plan, field, left, right) {
   return [index.get(left), index.get(right)];
 }
 
-function slice(payload, candidate) {
+function slice(evidence, candidate) {
   const { start, end } = geometry(candidate);
-  return { start, end, hex: payload.subarray(start, end).toString('hex') };
+  return { start, end, hex: evidence.source.subarray(start - evidence.base, end - evidence.base).toString('hex') };
 }
 
 function compareTrial(trial, field, a, b) {
   const reference = trial.definition.reference[field];
-  const left = interpreted(trial.payload, a);
-  const right = interpreted(trial.payload, b);
-  const agreesA = reference === null ? null : agrees(rawValue(trial.payload, a), a, reference);
-  const agreesB = reference === null ? null : agrees(rawValue(trial.payload, b), b, reference);
+  const evidenceA = candidateEvidence(trial, a);
+  const evidenceB = candidateEvidence(trial, b);
+  const left = evidenceA ? interpretedEvidence(evidenceA, a) : null;
+  const right = evidenceB ? interpretedEvidence(evidenceB, b) : null;
+  const agreesA = reference === null || !evidenceA ? null : agrees(left.raw, a, reference);
+  const agreesB = reference === null || !evidenceB ? null : agrees(right.raw, b, reference);
   const classification = reference === null ? 'unreferenced' :
+    !evidenceA || !evidenceB ? 'no-evidence' :
     agreesA && agreesB ? 'both-agree' : agreesA ? 'left-only' : agreesB ? 'right-only' : 'neither';
   return {
     probe: trial.id,
     role: trial.definition.role,
     reference,
-    left: { ...left, bytes: slice(trial.payload, a), agrees: agreesA },
-    right: { ...right, bytes: slice(trial.payload, b), agrees: agreesB },
+    left: left ? { ...left, bytes: slice(evidenceA, a), agrees: agreesA } : { bytes: null, agrees: null },
+    right: right ? { ...right, bytes: slice(evidenceB, b), agrees: agreesB } : { bytes: null, agrees: null },
     classification,
   };
 }
